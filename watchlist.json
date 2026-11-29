@@ -1,0 +1,6 @@
+{
+  "NVDA": { "target": 155.0, "volume_multiplier": 2.0 },
+  "AAPL": { "target": 360.0, "volume_multiplier": 2.0 },
+  "MSFT": { "target": 500.0, "volume_multiplier": 2.0 },
+  "GOOGL": { "target": 300.0, "volume_multiplier": 2.0 }
+}
