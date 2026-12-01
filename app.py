@@ -1,151 +1,196 @@
 import os
+import smtplib
 import sqlite3
 import threading
 import time
-from datetime import datetime
-from flask import Flask, request, redirect, render_template_string
+from email.message import EmailMessage
+
+from alpaca.data.enums import DataFeed
 from alpaca.data.live import StockDataStream
+from alpaca.trading.client import TradingClient
+from flask import Flask, redirect, render_template_string, request, url_for
 
 app = Flask(__name__)
 DB_PATH = "alerts.db"
-latest_prices = {}
+
+API_KEY = os.environ.get("ALPACA_API_KEY", "")
+SECRET_KEY = os.environ.get("ALPACA_SECRET_KEY", "")
+EMAIL_SENDER = os.environ.get("EMAIL_SENDER", "")
+EMAIL_APP_PASSWORD = os.environ.get("EMAIL_APP_PASSWORD", "").replace(" ", "")
+EMAIL_RECIPIENT = os.environ.get("EMAIL_RECIPIENT", "") or EMAIL_SENDER
+
+trading_client = TradingClient(API_KEY, SECRET_KEY, paper=True)
+
 
 def init_db():
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    cur = conn.cursor()
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS targets (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            symbol TEXT NOT NULL,
-            target_price REAL NOT NULL,
-            direction TEXT NOT NULL,
-            triggered INTEGER DEFAULT 0,
-            hit_time TEXT
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS alerts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                symbol TEXT NOT NULL,
+                target_price REAL NOT NULL,
+                direction TEXT NOT NULL,
+                triggered INTEGER DEFAULT 0
+            )
+            """
         )
-    """)
-    conn.commit()
-    conn.close()
 
-init_db()
 
-HTML = """
+def send_alert_email(symbol: str, target_price: float, current_price: float, direction: str):
+    if not EMAIL_SENDER or not EMAIL_APP_PASSWORD or not EMAIL_RECIPIENT:
+        print("Missing email env vars; skipping email.")
+        return
+
+    msg = EmailMessage()
+    msg["Subject"] = f"{symbol} hit ${current_price:.2f}!"
+    msg["From"] = EMAIL_SENDER
+    msg["To"] = EMAIL_RECIPIENT
+    msg.set_content(
+        f"It hit the price, yay! {symbol} is now at ${current_price:.2f} "
+        f"(your target was {direction} ${target_price:.2f})."
+    )
+
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
+        smtp.login(EMAIL_SENDER, EMAIL_APP_PASSWORD)
+        smtp.send_message(msg)
+
+
+def check_price_against_alerts(symbol: str, price: float):
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            "SELECT id, target_price, direction FROM alerts WHERE symbol = ? AND triggered = 0",
+            (symbol,),
+        ).fetchall()
+
+        for alert_id, target_price, direction in rows:
+            hit = (direction == "above" and price >= target_price) or (
+                direction == "below" and price <= target_price
+            )
+            if hit:
+                conn.execute("UPDATE alerts SET triggered = 1 WHERE id = ?", (alert_id,))
+                conn.commit()
+                send_alert_email(symbol, target_price, price, direction)
+
+
+def stream_worker():
+    while True:
+        try:
+            with sqlite3.connect(DB_PATH) as conn:
+                symbols = [
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT DISTINCT symbol FROM alerts WHERE triggered = 0"
+                    ).fetchall()
+                ]
+
+            if not symbols:
+                time.sleep(5)
+                continue
+
+            stream = StockDataStream(API_KEY, SECRET_KEY, feed=DataFeed.IEX)
+
+            async def on_trade(trade):
+                sym = trade.symbol.upper()
+                price = float(trade.price)
+                check_price_against_alerts(sym, price)
+
+            stream.subscribe_trades(on_trade, *symbols)
+            stream.run()
+        except Exception as exc:
+            print("Stream error, retrying:", exc)
+            time.sleep(5)
+
+
+HTML_PAGE = """
 <!doctype html>
 <html>
 <head>
-  <title>Stock Bot</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dad's Stock Alert Bot</title>
   <style>
-    body { font-family: Arial, sans-serif; max-width: 720px; margin: 30px auto; padding: 0 16px; background: #0f172a; color: #f8fafc; }
-    input, select, button { padding: 8px 10px; margin: 4px 0; border-radius: 6px; border: 1px solid #334155; }
-    input, select { background: #1e293b; color: #f8fafc; }
-    button { background: #2563eb; color: white; border: none; cursor: pointer; font-weight: bold; }
-    table { width: 100%; border-collapse: collapse; margin-top: 20px; }
-    th, td { padding: 10px; border-bottom: 1px solid #334155; text-align: left; }
+    body { font-family: Arial, sans-serif; max-width: 600px; margin: 40px auto; padding: 0 16px; background: #f5f7fb; }
+    .card { background: white; padding: 20px; border-radius: 10px; box-shadow: 0 2px 8px rgba(0,0,0,0.08); margin-bottom: 20px; }
+    input, select, button { padding: 10px; margin: 6px 0; width: 100%; box-sizing: border-box; }
+    button { background: #2563eb; color: white; border: none; border-radius: 6px; cursor: pointer; font-weight: bold; }
+    .error { color: #b91c1c; background: #fee2e2; padding: 10px; border-radius: 6px; margin-bottom: 12px; }
   </style>
 </head>
 <body>
-  <h2>Live Stock Target Bot</h2>
-  <form method="post" action="/add">
-    <input name="symbol" placeholder="Ticker (e.g. NVDA)" required>
-    <input name="target_price" type="number" step="0.01" placeholder="Target $" required>
-    <select name="direction">
-      <option value="above">Hit or go above</option>
-      <option value="below">Drop to or below</option>
-    </select>
-    <button type="submit">Add Target</button>
-  </form>
+  <div class="card">
+    <h2>Stock Price Alert Bot</h2>
+    {% if error %}<div class="error">{{ error }}</div>{% endif %}
+    <form method="post" action="/add">
+      <label>Stock Ticker (e.g. NVDA, AAPL)</label>
+      <input name="symbol" placeholder="NVDA" required>
+      <label>Target Price ($)</label>
+      <input name="target_price" type="number" step="0.01" placeholder="140.00" required>
+      <label>Alert When Price Goes</label>
+      <select name="direction">
+        <option value="above">At or Above Target</option>
+        <option value="below">At or Below Target</option>
+      </select>
+      <button type="submit">Set Alert</button>
+    </form>
+  </div>
 
-  <table>
-    <tr><th>Stock</th><th>Live $</th><th>Target</th><th>Status</th><th>Hit Time</th><th></th></tr>
-    {% for r in rows %}
-    <tr>
-      <td><b>{{ r[1] }}</b></td>
-      <td>{{ latest_prices.get(r[1], "-") }}</td>
-      <td>{{ "≥" if r[3] == "above" else "≤" }} ${{ "%.2f"|format(r[2]) }}</td>
-      <td>{{ "HIT" if r[4] else "Watching" }}</td>
-      <td>{{ r[5] or "-" }}</td>
-      <td><a href="/delete/{{ r[0] }}" style="color:#f87171;">Remove</a></td>
-    </tr>
+  <div class="card">
+    <h3>Your Alerts</h3>
+    {% for a in alerts %}
+      <p>
+        <strong>{{ a[1] }}</strong> — {{ a[3] }} ${{ "%.2f"|format(a[2]) }}
+        {% if a[4] == 1 %} (Triggered ✅){% else %} (Watching 👀){% endif %}
+      </p>
+    {% else %}
+      <p>No alerts yet.</p>
     {% endfor %}
-  </table>
+  </div>
 </body>
 </html>
 """
 
+
 @app.route("/")
-def home():
-    conn = sqlite3.connect(DB_PATH)
-    rows = conn.execute("SELECT * FROM targets ORDER BY id DESC").fetchall()
-    conn.close()
-    return render_template_string(HTML, rows=rows, latest_prices=latest_prices)
+def index():
+    with sqlite3.connect(DB_PATH) as conn:
+        alerts = conn.execute(
+            "SELECT id, symbol, target_price, direction, triggered FROM alerts ORDER BY id DESC"
+        ).fetchall()
+    error = request.args.get("error")
+    return render_template_string(HTML_PAGE, alerts=alerts, error=error)
+
 
 @app.route("/add", methods=["POST"])
-def add():
-    symbol = request.form["symbol"].strip().upper()
-    target_price = float(request.form["target_price"])
-    direction = request.form["direction"]
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute(
-        "INSERT INTO targets (symbol, target_price, direction) VALUES (?, ?, ?)",
-        (symbol, target_price, direction),
-    )
-    conn.commit()
-    conn.close()
-    return redirect("/")
+def add_alert():
+    symbol = request.form.get("symbol", "").strip().upper()
+    direction = request.form.get("direction", "above")
+    try:
+        target_price = float(request.form.get("target_price", "0"))
+    except ValueError:
+        return redirect(url_for("index", error="Enter a valid target price."))
 
-@app.route("/delete/<int:item_id>")
-def delete(item_id):
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute("DELETE FROM targets WHERE id = ?", (item_id,))
-    conn.commit()
-    conn.close()
-    return redirect("/")
+    if not symbol or target_price <= 0:
+        return redirect(url_for("index", error="Enter a valid ticker and price."))
 
-async def handle_trade(trade):
-    sym = trade.symbol.upper()
-    price = float(trade.price)
-    latest_prices[sym] = f"${price:.2f}"
-    hit_now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        asset = trading_client.get_asset(symbol)
+        if not asset.tradable:
+            return redirect(url_for("index", error=f"{symbol} is not a tradable stock."))
+    except Exception:
+        return redirect(url_for("index", error=f"Error: '{symbol}' isn't a valid stock name."))
 
-    conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-    rows = cur.execute(
-        "SELECT id, target_price, direction FROM targets WHERE symbol = ? AND triggered = 0",
-        (sym,),
-    ).fetchall()
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT INTO alerts (symbol, target_price, direction, triggered) VALUES (?, ?, ?, 0)",
+            (symbol, target_price, direction),
+        )
+        conn.commit()
 
-    for tid, target, direction in rows:
-        hit = (direction == "above" and price >= target) or (direction == "below" and price <= target)
-        if hit:
-            cur.execute(
-                "UPDATE targets SET triggered = 1, hit_time = ? WHERE id = ?",
-                (hit_now, tid),
-            )
-            print(f"ALERT: {sym} hit ${price:.2f} (target {target}) at {hit_now}", flush=True)
-    conn.commit()
-    conn.close()
+    return redirect(url_for("index"))
 
-def start_stream():
-    key = os.getenv("ALPACA_API_KEY")
-    secret = os.getenv("ALPACA_SECRET_KEY")
-    if not key or not secret:
-        print("Waiting for ALPACA_API_KEY and ALPACA_SECRET_KEY...", flush=True)
-        return
 
-    while True:
-        try:
-            conn = sqlite3.connect(DB_PATH)
-            symbols = [r[0] for r in conn.execute("SELECT DISTINCT symbol FROM targets WHERE triggered = 0").fetchall()]
-            conn.close()
-            if symbols:
-                stream = StockDataStream(key, secret)
-                stream.subscribe_trades(handle_trade, *symbols)
-                stream.run()
-        except Exception as e:
-            print("Stream retry:", e, flush=True)
-        time.sleep(5)
-
-threading.Thread(target=start_stream, daemon=True).start()
+init_db()
+threading.Thread(target=stream_worker, daemon=True).start()
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 8080)))
+    port = int(os.environ.get("PORT", 8080))
+    app.run(host="0.0.0.0", port=port)
